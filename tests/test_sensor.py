@@ -219,7 +219,14 @@ def test_bulletin_coordinator_fetch_and_cache():
     list_resp.json.return_value = {
         "Data": {
             "Announcements": [
-                {"Id": "101", "Title": "測試公告", "Start": "2026/12/13", "End": "2026/12/20"}
+                {
+                    "Id": "101",
+                    "ComId": "com1",
+                    "TypeName": "社區公告",
+                    "Title": "測試公告",
+                    "Start": "2026/12/13",
+                    "End": "2026/12/20",
+                }
             ]
         }
     }
@@ -262,3 +269,69 @@ def test_bulletin_coordinator_fetch_empty():
         result = coordinator._fetch_data()
         assert result["latest"]["title"] == "無公告"
         assert result["total_count"] == 0
+
+
+def test_bulletin_coordinator_filters_platform_ads():
+    hass = MagicMock()
+    coordinator = SmartdailyBulletinUpdateCoordinator(hass, "dev1", "com1")
+
+    token_resp = MagicMock(status_code=200)
+    token_resp.json.return_value = {"Data": {"token": "tok123"}}
+    mixed_list_resp = MagicMock(status_code=200)
+    mixed_list_resp.json.return_value = {
+        "Data": {
+            "Announcements": [
+                {
+                    "Id": "ad_1",
+                    "ComId": "",
+                    "TypeName": "活動",
+                    "Title": "【專屬社區限定】冷氣及洗衣機清洗集購優惠立即+1",
+                    "Start": "2026/11/26",
+                    "End": "",
+                },
+                {
+                    "Id": "real_1",
+                    "ComId": "com1",
+                    "TypeName": "公告",
+                    "Title": "停水清洗水塔通知",
+                    "Start": "2026/12/13",
+                    "End": "2026/12/14",
+                },
+            ]
+        }
+    }
+    detail_resp = MagicMock(status_code=200)
+    detail_resp.json.return_value = {
+        "Data": {"Type": "社區", "Content": "請儲水備用", "AttachedFile": []}
+    }
+
+    ads_only_list_resp = MagicMock(status_code=200)
+    ads_only_list_resp.json.return_value = {
+        "Data": {
+            "Announcements": [
+                {
+                    "Id": "ad_1",
+                    "ComId": "",
+                    "TypeName": "活動",
+                    "Title": "冷氣清洗優惠",
+                    "Start": "2026/11/26",
+                    "End": "",
+                }
+            ]
+        }
+    }
+
+    with patch(
+        "custom_components.smartdaily_postal_ha.sensor.requests.get",
+        side_effect=[token_resp, mixed_list_resp, detail_resp, token_resp, ads_only_list_resp],
+    ):
+        mixed = coordinator._fetch_data()
+        assert mixed["latest"]["id"] == "real_1"
+        assert mixed["latest"]["title"] == "停水清洗水塔通知"
+        assert mixed["latest"]["type_name"] == "公告"
+        assert mixed["latest"]["com_id"] == "com1"
+        assert mixed["total_count"] == 1
+
+        only_ads = coordinator._fetch_data()
+        assert only_ads["latest"]["title"] == "無公告"
+        assert only_ads["total_count"] == 0

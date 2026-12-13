@@ -37,6 +37,15 @@ def clean_html_content(raw_content):
     return html.unescape(text).strip()
 
 
+def is_platform_ad(announcement, detail_data=None):
+    """Return True if an announcement is a SmartDaily platform/system ad."""
+    if not (announcement.get("ComId") or "").strip():
+        return True
+    if detail_data is not None and (detail_data.get("Type") or "").strip() == "系統":
+        return True
+    return False
+
+
 def parse_time(time_str):
     """Parse time string to standard format."""
     if "剛剛" in time_str:
@@ -248,13 +257,18 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
             raise UpdateFailed(f"Bulletin API request failed: {response.status_code}")
 
         data = response.json()
-        announcements = (data.get("Data") or {}).get("Announcements") or []
+        raw_announcements = (data.get("Data") or {}).get("Announcements") or []
+        announcements = [
+            ann for ann in raw_announcements if not is_platform_ad(ann)
+        ]
 
         if not announcements:
             return {
                 "latest": {
                     "id": "",
                     "title": "無公告",
+                    "type_name": "",
+                    "com_id": "",
                     "start_date": "",
                     "end_date": "",
                     "content": "",
@@ -299,6 +313,8 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
             "latest": {
                 "id": announcement_id,
                 "title": latest.get("Title", ""),
+                "type_name": latest.get("TypeName", ""),
+                "com_id": latest.get("ComId", ""),
                 "start_date": latest.get("Start", ""),
                 "end_date": latest.get("End", ""),
                 "content": content,
@@ -310,6 +326,7 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
                 {
                     "id": ann.get("Id"),
                     "title": ann.get("Title", ""),
+                    "type_name": ann.get("TypeName", ""),
                     "start_date": ann.get("Start", ""),
                 }
                 for ann in announcements[:MAX_BULLETIN_LIST]
@@ -599,6 +616,8 @@ class CommunityBulletinSensor(CoordinatorEntity, Entity):
         return {
             "id": latest.get("id", ""),
             "title": latest.get("title", ""),
+            "type_name": latest.get("type_name", ""),
+            "com_id": latest.get("com_id", ""),
             "start_date": latest.get("start_date", ""),
             "end_date": latest.get("end_date", ""),
             "content": latest.get("content", ""),
