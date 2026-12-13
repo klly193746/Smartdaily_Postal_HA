@@ -1,13 +1,22 @@
 
-DOMAIN = "smartdaily_postal_ha"
+from .const import DOMAIN
+
 PLATFORMS = ["sensor", "camera"]
 
 
 async def async_setup_entry(hass, config_entry):
     """Set up smartdaily_postal_ha from a config entry."""
+    config_entry.async_on_unload(
+        config_entry.add_update_listener(async_reload_entry)
+    )
     # Forward the setup to the sensor and camera platforms
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
     return True
+
+
+async def async_reload_entry(hass, config_entry):
+    """Reload config entry when options are updated."""
+    await hass.config_entries.async_reload(config_entry.entry_id)
 
 
 async def async_unload_entry(hass, config_entry):

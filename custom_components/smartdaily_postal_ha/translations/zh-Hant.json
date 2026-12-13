@@ -24,5 +24,20 @@
         "abort": {
             "already_configured": "設備已經被配置。"
         }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "智生活設定",
+                "description": "調整包裹顯示數量、更新頻率與社區公告廣告過濾規則（儲存後會自動重新載入套用，無需重啟 HA）。",
+                "data": {
+                    "package_slots": "包裹顯示槽位數量（0～20）",
+                    "postal_scan_interval": "包裹更新頻率（分鐘，5～1440）",
+                    "bulletin_scan_interval": "社區公告更新頻率（分鐘，5～1440）",
+                    "filter_platform_ads": "自動過濾智生活系統／平台廣告",
+                    "ad_keywords": "額外排除廣告關鍵字（以逗號分隔，留空則不套用）"
+                }
+            }
+        }
     }
 }

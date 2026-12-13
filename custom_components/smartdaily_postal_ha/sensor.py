@@ -18,12 +18,25 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 
-DOMAIN = "smartdaily_postal_ha"
-DEVICE_NAME = "智生活"
-SCAN_INTERVAL = timedelta(minutes=15)
-BULLETIN_SCAN_INTERVAL = timedelta(minutes=15)
+from .const import (
+    CONF_AD_KEYWORDS,
+    CONF_BULLETIN_SCAN_INTERVAL,
+    CONF_FILTER_PLATFORM_ADS,
+    CONF_PACKAGE_SLOTS,
+    CONF_POSTAL_SCAN_INTERVAL,
+    DEFAULT_AD_KEYWORDS,
+    DEFAULT_BULLETIN_SCAN_INTERVAL,
+    DEFAULT_FILTER_PLATFORM_ADS,
+    DEFAULT_PACKAGE_SLOTS,
+    DEFAULT_POSTAL_SCAN_INTERVAL,
+    DEVICE_NAME,
+    DOMAIN,
+)
+
+SCAN_INTERVAL = timedelta(minutes=DEFAULT_POSTAL_SCAN_INTERVAL)
+BULLETIN_SCAN_INTERVAL = timedelta(minutes=DEFAULT_BULLETIN_SCAN_INTERVAL)
 MIN_TIME_BETWEEN_UPDATES = timedelta(hours=12)
-MAX_PACKAGE_SLOTS = 4  # 最多顯示 4 個包裹 slot
+MAX_PACKAGE_SLOTS = DEFAULT_PACKAGE_SLOTS  # 預設顯示 4 個包裹 slot
 MAX_BULLETIN_LIST = 5  # 屬性中最多列出 5 筆最新公告
 MAX_STATE_LENGTH = 255
 
@@ -37,12 +50,26 @@ def clean_html_content(raw_content):
     return html.unescape(text).strip()
 
 
-def is_platform_ad(announcement, detail_data=None):
-    """Return True if an announcement is a SmartDaily platform/system ad."""
-    if not (announcement.get("ComId") or "").strip():
-        return True
-    if detail_data is not None and (detail_data.get("Type") or "").strip() == "系統":
-        return True
+def parse_ad_keywords(keywords_str):
+    """Parse comma-separated ad keywords into a cleaned list."""
+    if not keywords_str:
+        return []
+    return [kw.strip() for kw in re.split(r"[,，、]", keywords_str) if kw.strip()]
+
+
+def is_platform_ad(
+    announcement, detail_data=None, filter_platform_ads=True, ad_keywords=None
+):
+    """Return True if an announcement is a platform ad or matches ad keywords."""
+    if filter_platform_ads:
+        if not (announcement.get("ComId") or "").strip():
+            return True
+        if detail_data is not None and (detail_data.get("Type") or "").strip() == "系統":
+            return True
+    if ad_keywords:
+        title = announcement.get("Title") or ""
+        if any(kw in title for kw in ad_keywords):
+            return True
     return False
 
 
@@ -93,13 +120,13 @@ def parse_time(time_str):
 class SmartdailyDataUpdateCoordinator(DataUpdateCoordinator):
     """Class to manage fetching Smartdaily data."""
 
-    def __init__(self, hass, device_id, com_id):
+    def __init__(self, hass, device_id, com_id, scan_interval=SCAN_INTERVAL):
         """Initialize the coordinator."""
         super().__init__(
             hass,
             _LOGGER,
             name="Smartdaily Postal",
-            update_interval=SCAN_INTERVAL,
+            update_interval=scan_interval,
         )
         self._device_id = device_id
         self._com_id = com_id
@@ -192,19 +219,29 @@ class SmartdailyDataUpdateCoordinator(DataUpdateCoordinator):
 class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
     """Class to manage fetching Smartdaily community bulletins."""
 
-    def __init__(self, hass, device_id, com_id):
+    def __init__(
+        self,
+        hass,
+        device_id,
+        com_id,
+        scan_interval=BULLETIN_SCAN_INTERVAL,
+        filter_platform_ads=DEFAULT_FILTER_PLATFORM_ADS,
+        ad_keywords=None,
+    ):
         """Initialize the bulletin coordinator."""
         super().__init__(
             hass,
             _LOGGER,
             name="Smartdaily Bulletin",
-            update_interval=BULLETIN_SCAN_INTERVAL,
+            update_interval=scan_interval,
         )
         self._device_id = device_id
         self._com_id = com_id
         self._kingnet_auth = ""
         self._cached_detail_id = None
         self._cached_detail_data = None
+        self._filter_platform_ads = filter_platform_ads
+        self._ad_keywords = list(ad_keywords or [])
 
     def _update_token(self):
         """Update the KingnetAuth token."""
@@ -259,7 +296,13 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
         data = response.json()
         raw_announcements = (data.get("Data") or {}).get("Announcements") or []
         announcements = [
-            ann for ann in raw_announcements if not is_platform_ad(ann)
+            ann
+            for ann in raw_announcements
+            if not is_platform_ad(
+                ann,
+                filter_platform_ads=self._filter_platform_ads,
+                ad_keywords=self._ad_keywords,
+            )
         ]
 
         if not announcements:
@@ -336,38 +379,73 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set up the sensor based on a config entry."""
+    from homeassistant.helpers import entity_registry as er
+
     device_id = config_entry.data.get("DeviceID")
     com_id = config_entry.data.get("com_id")
-    
+    options = config_entry.options
+
+    package_slots = int(options.get(CONF_PACKAGE_SLOTS, DEFAULT_PACKAGE_SLOTS))
+    postal_minutes = int(
+        options.get(CONF_POSTAL_SCAN_INTERVAL, DEFAULT_POSTAL_SCAN_INTERVAL)
+    )
+    bulletin_minutes = int(
+        options.get(CONF_BULLETIN_SCAN_INTERVAL, DEFAULT_BULLETIN_SCAN_INTERVAL)
+    )
+    filter_platform_ads = bool(
+        options.get(CONF_FILTER_PLATFORM_ADS, DEFAULT_FILTER_PLATFORM_ADS)
+    )
+    ad_keywords = parse_ad_keywords(
+        options.get(CONF_AD_KEYWORDS, DEFAULT_AD_KEYWORDS)
+    )
+
+    # Clean up excess slot entities if package_slots was decreased
+    registry = er.async_get(hass)
+    slot_prefix = f"{device_id}_{com_id}_slot_"
+    for entry in er.async_entries_for_config_entry(registry, config_entry.entry_id):
+        if entry.unique_id and entry.unique_id.startswith(slot_prefix):
+            suffix = entry.unique_id[len(slot_prefix):]
+            if suffix.isdigit() and int(suffix) > package_slots:
+                registry.async_remove(entry.entity_id)
+
     # Initialize domain data if not exists
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
-    
+
     # Create coordinators
-    coordinator = SmartdailyDataUpdateCoordinator(hass, device_id, com_id)
-    bulletin_coordinator = SmartdailyBulletinUpdateCoordinator(hass, device_id, com_id)
-    
+    coordinator = SmartdailyDataUpdateCoordinator(
+        hass, device_id, com_id, scan_interval=timedelta(minutes=postal_minutes)
+    )
+    bulletin_coordinator = SmartdailyBulletinUpdateCoordinator(
+        hass,
+        device_id,
+        com_id,
+        scan_interval=timedelta(minutes=bulletin_minutes),
+        filter_platform_ads=filter_platform_ads,
+        ad_keywords=ad_keywords,
+    )
+
     # Fetch initial data
     await coordinator.async_config_entry_first_refresh()
     try:
         await bulletin_coordinator.async_config_entry_first_refresh()
     except Exception as err:
         _LOGGER.warning("Initial community bulletin fetch failed: %s", err)
-    
+
     # Store coordinators
     hass.data[DOMAIN][config_entry.entry_id] = coordinator
     hass.data[DOMAIN][f"{config_entry.entry_id}_bulletin"] = bulletin_coordinator
-    
+
     # Create entities
     entities = [
         PackageTrackerSensor(coordinator, device_id, com_id),
         CommunityBulletinSensor(bulletin_coordinator, device_id, com_id),
     ]
-    
-    # Add package slot sensors (1-4)
-    for slot in range(1, MAX_PACKAGE_SLOTS + 1):
+
+    # Add package slot sensors (1..package_slots)
+    for slot in range(1, package_slots + 1):
         entities.append(PackageSlotSensor(coordinator, device_id, com_id, slot))
-    
+
     async_add_entities(entities, True)
 
 

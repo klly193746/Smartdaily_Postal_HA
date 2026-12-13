@@ -1,7 +1,7 @@
 {
     "domain": "smartdaily_postal_ha",
     "name": "智生活",
-    "version": "0.6.4",
+    "version": "0.6.5",
     "iot_class": "cloud_polling",
     "documentation": "https://github.com/klly193746/Smartdaily_Postal_HA",
     "issue_tracker": "https://github.com/klly193746/Smartdaily_Postal_HA/issues",

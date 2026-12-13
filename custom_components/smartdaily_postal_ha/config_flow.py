@@ -1,15 +1,34 @@
+import aiohttp
+import requests
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
-import requests
-import aiohttp
 
-DOMAIN = "smartdaily_postal_ha"
+from .const import (
+    CONF_AD_KEYWORDS,
+    CONF_BULLETIN_SCAN_INTERVAL,
+    CONF_FILTER_PLATFORM_ADS,
+    CONF_PACKAGE_SLOTS,
+    CONF_POSTAL_SCAN_INTERVAL,
+    DEFAULT_AD_KEYWORDS,
+    DEFAULT_BULLETIN_SCAN_INTERVAL,
+    DEFAULT_FILTER_PLATFORM_ADS,
+    DEFAULT_PACKAGE_SLOTS,
+    DEFAULT_POSTAL_SCAN_INTERVAL,
+    DOMAIN,
+)
+
 KingnetAuthValue = ""
 
 
 class MyParcelTrackerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """smartdaily_postal_ha config flow."""
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        """Get the options flow for this handler."""
+        return SmartdailyOptionsFlowHandler()
 
     async def async_step_user(self, user_input=None):
         """Handle a flow initialized by the user."""
@@ -108,3 +127,47 @@ class MyParcelTrackerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     # 可以考虑抛出异常或进行其他错误处理
 
         return communities
+
+
+class SmartdailyOptionsFlowHandler(config_entries.OptionsFlow):
+    """Handle options flow for SmartDaily (智生活)."""
+
+    async def async_step_init(self, user_input=None):
+        """Manage the integration options."""
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+
+        options = self.config_entry.options
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_PACKAGE_SLOTS,
+                        default=options.get(CONF_PACKAGE_SLOTS, DEFAULT_PACKAGE_SLOTS),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=0, max=20)),
+                    vol.Required(
+                        CONF_POSTAL_SCAN_INTERVAL,
+                        default=options.get(
+                            CONF_POSTAL_SCAN_INTERVAL, DEFAULT_POSTAL_SCAN_INTERVAL
+                        ),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=5, max=1440)),
+                    vol.Required(
+                        CONF_BULLETIN_SCAN_INTERVAL,
+                        default=options.get(
+                            CONF_BULLETIN_SCAN_INTERVAL, DEFAULT_BULLETIN_SCAN_INTERVAL
+                        ),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=5, max=1440)),
+                    vol.Required(
+                        CONF_FILTER_PLATFORM_ADS,
+                        default=options.get(
+                            CONF_FILTER_PLATFORM_ADS, DEFAULT_FILTER_PLATFORM_ADS
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_AD_KEYWORDS,
+                        default=options.get(CONF_AD_KEYWORDS, DEFAULT_AD_KEYWORDS),
+                    ): str,
+                }
+            ),
+        )

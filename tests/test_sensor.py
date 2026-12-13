@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 import pytest
 from custom_components.smartdaily_postal_ha.sensor import (
@@ -5,7 +6,10 @@ from custom_components.smartdaily_postal_ha.sensor import (
     PackageTrackerSensor,
     PackageSlotSensor,
     SmartdailyBulletinUpdateCoordinator,
+    SmartdailyDataUpdateCoordinator,
     clean_html_content,
+    is_platform_ad,
+    parse_ad_keywords,
     parse_time,
 )
 
@@ -335,3 +339,82 @@ def test_bulletin_coordinator_filters_platform_ads():
         only_ads = coordinator._fetch_data()
         assert only_ads["latest"]["title"] == "無公告"
         assert only_ads["total_count"] == 0
+
+
+def test_parse_ad_keywords():
+    assert parse_ad_keywords("集購, 智樂家，團購、專屬社區限定") == [
+        "集購",
+        "智樂家",
+        "團購",
+        "專屬社區限定",
+    ]
+    assert parse_ad_keywords("") == []
+    assert parse_ad_keywords(None) == []
+
+
+def test_is_platform_ad_options():
+    ad_ann = {"Id": "1", "ComId": "", "Title": "冷氣清洗"}
+    real_ann = {"Id": "2", "ComId": "com1", "Title": "團購優惠活動"}
+
+    assert is_platform_ad(ad_ann, filter_platform_ads=True) is True
+    assert is_platform_ad(ad_ann, filter_platform_ads=False) is False
+    assert is_platform_ad(real_ann, filter_platform_ads=True) is False
+    assert (
+        is_platform_ad(real_ann, filter_platform_ads=True, ad_keywords=["團購"])
+        is True
+    )
+
+
+def test_bulletin_coordinator_custom_options_and_intervals():
+    hass = MagicMock()
+    postal_coord = SmartdailyDataUpdateCoordinator(
+        hass, "dev1", "com1", scan_interval=timedelta(minutes=10)
+    )
+    assert postal_coord.update_interval == timedelta(minutes=10)
+
+    coordinator = SmartdailyBulletinUpdateCoordinator(
+        hass,
+        "dev1",
+        "com1",
+        scan_interval=timedelta(minutes=45),
+        filter_platform_ads=False,
+        ad_keywords=["團購"],
+    )
+    assert coordinator.update_interval == timedelta(minutes=45)
+
+    token_resp = MagicMock(status_code=200)
+    token_resp.json.return_value = {"Data": {"token": "tok123"}}
+    list_resp = MagicMock(status_code=200)
+    list_resp.json.return_value = {
+        "Data": {
+            "Announcements": [
+                {
+                    "Id": "kw_ad",
+                    "ComId": "com1",
+                    "TypeName": "公告",
+                    "Title": "社區團購生鮮",
+                    "Start": "2026/12/13",
+                    "End": "",
+                },
+                {
+                    "Id": "sys_ad",
+                    "ComId": "",
+                    "TypeName": "活動",
+                    "Title": "平台一般訊息",
+                    "Start": "2026/12/12",
+                    "End": "",
+                },
+            ]
+        }
+    }
+    detail_resp = MagicMock(status_code=200)
+    detail_resp.json.return_value = {"Data": {"Content": "保留內容", "AttachedFile": []}}
+
+    with patch(
+        "custom_components.smartdaily_postal_ha.sensor.requests.get",
+        side_effect=[token_resp, list_resp, detail_resp],
+    ):
+        result = coordinator._fetch_data()
+        # kw_ad filtered by ad_keywords; sys_ad kept because filter_platform_ads=False
+        assert result["latest"]["id"] == "sys_ad"
+        assert result["latest"]["title"] == "平台一般訊息"
