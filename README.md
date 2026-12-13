@@ -1,8 +1,8 @@
-# Smartdaily\_Postal\_HA
+# Smartdaily\_Postal\_HA（智生活）
 
 
 
-### 將今網智生活的包裹領取狀態串接到Home Assistant的工具
+### 將今網智生活的包裹領取狀態與社區公告串接到 Home Assistant 的工具
 
 ## 安裝
 
@@ -25,19 +25,21 @@
 
 1. 在HACS中，選擇“Integrations”。
 2. 點擊右上角的選單按鈕，選擇`Custom repositories`，將此repo貼上，類型選擇`Integration`。
-3. 搜索“智生活包裹追蹤”並安裝。
+3. 搜索“智生活”並安裝。
 
 ### 配置Home Assistant
 
 1. 重新啟動您的Home Assistant。
 2. 在Home Assistant的“配置” > “整合”頁面上，點擊“添加集成”。
-3. 搜索“智生活包裹追蹤”並選擇它。
+3. 搜索“智生活”並選擇它。
 4. 在出現的窗口中，輸入先前辨識出來的`DeviceSn(或DeviceCode)`值。
 5. 點擊“提交”，並選擇自己的社區，完成設置。
 
 ## 使用
 
-一旦完成安裝和配置，您將可以在Home Assistant中看到一個新的感應器，顯示您的包裹追蹤信息。
+一旦完成安裝和配置，您將可以在 Home Assistant 中看到以下原生感應器：
+- **包裹追蹤**：`My Package Tracker` 與 `包裹 1` ~ `包裹 4`（每 5 分鐘更新一次）
+- **社區公告**：`社區公告`（每 30 分鐘自動抓取最新社區公告標題、內文與附件，無需手動設定 `bulletin_fetch.py`）
 
 ### 額外配置查看寄放物品詳情
 
@@ -229,57 +231,36 @@
 
 4. `return_postal_fetch.py` 也會輸出完整 `items` 陣列（前端或自訂卡片可直接取用）。
 
-### 額外配置查看社區公告
+### 社區公告功能（已內建整合）
 
-如果您想查看社區公告的詳細信息，請按照以下步驟進行設置：
+整合安裝完成後會自動建立「**社區公告**」感測器（預設每 30 分鐘更新一次），無須再手動下載 `bulletin_fetch.py` 或修改 `configuration.yaml`。
 
-1. 下載在 collection 資料夾內的 `bulletin_fetch.py`，編輯文件中的 `DeviceID` 和 `ComID`（社區ID），將其設置為您的裝置ID和社區ID。
-
-   > 💡 **如何取得社區ID？** 可以使用 `tool/API_Test/main.py` 工具查詢，或在整合設定完成後從 Home Assistant 的實體屬性中取得。
-
-2. 將編輯好的 Python 腳本 (`bulletin_fetch.py`) 上傳到 Home Assistant 的配置資料夾（通常是 `/config` 或 `/homeassistant`）。
-
-3. 在 Home Assistant 的 `configuration.yaml` 文件中添加以下 Command Line Sensor 設置：
-
-   ```yaml
-   command_line:
-      - sensor:
-            name: "社區公告"
-            command: "python /config/bulletin_fetch.py"
-            value_template: "{{ value_json.latest.title }}"
-            json_attributes_path: "$.latest"
-            json_attributes:
-               - id
-               - title
-               - start_date
-               - end_date
-               - content
-               - attachments
-               - attachment_count
-            scan_interval: 3600  # 每小時更新一次
-   ```
-
-4. 這樣您就可以在 Home Assistant 中查看最新的社區公告。公告的屬性包含：
+1. 社區公告感測器包含以下屬性：
 
    | 屬性 | 說明 |
    |------|------|
+   | `id` | 最新公告 ID |
    | `title` | 公告標題 |
    | `content` | 公告內容 |
    | `start_date` | 公告發布日期 |
    | `end_date` | 公告結束日期 |
    | `attachments` | 附件連結列表 |
    | `attachment_count` | 附件數量 |
+   | `total_count` | 公告筆數 |
+   | `announcements` | 最近 5 筆公告摘要列表 |
 
-5. 若要在 Lovelace 卡片中顯示公告內容，可以使用 Markdown 卡片：
+2. 若要在 Lovelace 卡片中顯示公告內容，可以使用 Markdown 卡片（請將實體名稱替換為您實際的社區公告感測器 ID）：
 
    ```yaml
    type: markdown
    content: |
-     ## {{ state_attr('sensor.she_qu_gong_gao', 'title') }}
-     **發布日期：** {{ state_attr('sensor.she_qu_gong_gao', 'start_date') }}
+     ## {{ state_attr('sensor.zhi_sheng_huo_she_qu_gong_gao', 'title') }}
+     **發布日期：** {{ state_attr('sensor.zhi_sheng_huo_she_qu_gong_gao', 'start_date') }}
      
-     {{ state_attr('sensor.she_qu_gong_gao', 'content') }}
+     {{ state_attr('sensor.zhi_sheng_huo_she_qu_gong_gao', 'content') }}
    ```
+
+> 💡 如仍需透過指令行方式獨立查詢，`collection/bulletin_fetch.py` 仍保留於專案中供參考。
 
 ## 🔐 給今網的 APP 改善建議
 

@@ -1,12 +1,13 @@
 {
     "domain": "smartdaily_postal_ha",
-    "name": "智生活包裹追蹤",
-    "version": "0.5.5",
+    "name": "智生活",
+    "version": "0.6.2",
     "iot_class": "cloud_polling",
-    "documentation": "https://github.com/andyching168/Smartdaily_Postal_HA",
-    "issue_tracker": "https://github.com/andyching168/Smartdaily_Postal_HA/issues",
+    "documentation": "https://github.com/klly193746/Smartdaily_Postal_HA",
+    "issue_tracker": "https://github.com/klly193746/Smartdaily_Postal_HA/issues",
     "config_flow": true,
     "codeowners": [
-        "@andyching168"
+        "@andyching168",
+        "@klly193746"
     ]
 }

@@ -1,7 +1,11 @@
+from unittest.mock import MagicMock, patch
 import pytest
 from custom_components.smartdaily_postal_ha.sensor import (
+    CommunityBulletinSensor,
     PackageTrackerSensor,
     PackageSlotSensor,
+    SmartdailyBulletinUpdateCoordinator,
+    clean_html_content,
     parse_time,
 )
 
@@ -134,3 +138,127 @@ def test_slot_sensor_attributes_with_package():
     assert attrs["pd_id"] == "123"
     assert attrs["p_name"] == "測試包裹"
     assert attrs["postal_img"] == "https://example.com/img.jpg"
+
+
+def make_bulletin_sensor(data=None, last_update_success=True):
+    """建立一個 CommunityBulletinSensor 實例"""
+    coordinator = MockCoordinator(data)
+    coordinator.last_update_success = last_update_success
+    return CommunityBulletinSensor(coordinator, "test_device", "test_com")
+
+
+def test_clean_html_content():
+    raw = "第一行<br>第二行<br/>第三行<br /><b>粗體</b> &amp; &nbsp;結尾"
+    assert clean_html_content(raw) == "第一行\n第二行\n第三行\n粗體 & \xa0結尾"
+    assert clean_html_content("") == ""
+
+
+def test_bulletin_sensor_init():
+    sensor = make_bulletin_sensor()
+    assert sensor.name == "社區公告"
+    assert sensor.unique_id == "test_device_test_com_bulletin"
+    assert sensor.device_info["name"] == "智生活"
+    assert sensor.icon == "mdi:bulletin-board"
+
+
+def test_bulletin_sensor_state_and_attributes():
+    data = {
+        "latest": {
+            "id": "ann_001",
+            "title": "社區停水通知",
+            "start_date": "2026/12/13",
+            "end_date": "2026/12/15",
+            "content": "明日上午停水清洗水塔",
+            "attachments": ["https://example.com/a.pdf"],
+            "attachment_count": 1,
+        },
+        "total_count": 2,
+        "announcements": [
+            {"id": "ann_001", "title": "社區停水通知", "start_date": "2026/12/13"},
+            {"id": "ann_000", "title": "電梯保養", "start_date": "2026/12/10"},
+        ],
+    }
+    sensor = make_bulletin_sensor(data=data)
+    assert sensor.state == "社區停水通知"
+    attrs = sensor.extra_state_attributes
+    assert attrs["id"] == "ann_001"
+    assert attrs["title"] == "社區停水通知"
+    assert attrs["content"] == "明日上午停水清洗水塔"
+    assert attrs["attachments"] == ["https://example.com/a.pdf"]
+    assert attrs["attachment_count"] == 1
+    assert attrs["total_count"] == 2
+    assert len(attrs["announcements"]) == 2
+
+
+def test_bulletin_sensor_long_title_truncation():
+    long_title = "公" * 300
+    data = {"latest": {"id": "1", "title": long_title}}
+    sensor = make_bulletin_sensor(data=data)
+    assert len(sensor.state) == 255
+    assert sensor.extra_state_attributes["title"] == long_title
+
+
+def test_bulletin_sensor_empty_and_none():
+    assert make_bulletin_sensor(data=None).state is None
+    assert make_bulletin_sensor(data=None).extra_state_attributes == {}
+    empty_data = {
+        "latest": {"id": "", "title": "無公告"},
+        "total_count": 0,
+        "announcements": [],
+    }
+    assert make_bulletin_sensor(data=empty_data).state == "無公告"
+
+
+def test_bulletin_coordinator_fetch_and_cache():
+    hass = MagicMock()
+    coordinator = SmartdailyBulletinUpdateCoordinator(hass, "dev1", "com1")
+
+    token_resp = MagicMock(status_code=200)
+    token_resp.json.return_value = {"Data": {"token": "tok123"}}
+    list_resp = MagicMock(status_code=200)
+    list_resp.json.return_value = {
+        "Data": {
+            "Announcements": [
+                {"Id": "101", "Title": "測試公告", "Start": "2026/12/13", "End": "2026/12/20"}
+            ]
+        }
+    }
+    detail_resp = MagicMock(status_code=200)
+    detail_resp.json.return_value = {
+        "Data": {
+            "Content": "內容第一行<br>內容第二行",
+            "AttachedFile": [{"Url": "https://example.com/doc.pdf"}],
+        }
+    }
+
+    with patch(
+        "custom_components.smartdaily_postal_ha.sensor.requests.get",
+        side_effect=[token_resp, list_resp, detail_resp, token_resp, list_resp],
+    ) as mock_get:
+        first = coordinator._fetch_data()
+        assert first["latest"]["id"] == "101"
+        assert first["latest"]["content"] == "內容第一行\n內容第二行"
+        assert first["latest"]["attachments"] == ["https://example.com/doc.pdf"]
+        assert mock_get.call_count == 3
+
+        second = coordinator._fetch_data()
+        assert second["latest"]["content"] == "內容第一行\n內容第二行"
+        assert mock_get.call_count == 5  # Detail call served from cache
+
+
+def test_bulletin_coordinator_fetch_empty():
+    hass = MagicMock()
+    coordinator = SmartdailyBulletinUpdateCoordinator(hass, "dev1", "com1")
+
+    token_resp = MagicMock(status_code=200)
+    token_resp.json.return_value = {"Data": {"token": "tok123"}}
+    list_resp = MagicMock(status_code=200)
+    list_resp.json.return_value = {"Data": {"Announcements": []}}
+
+    with patch(
+        "custom_components.smartdaily_postal_ha.sensor.requests.get",
+        side_effect=[token_resp, list_resp],
+    ):
+        result = coordinator._fetch_data()
+        assert result["latest"]["title"] == "無公告"
+        assert result["total_count"] == 0

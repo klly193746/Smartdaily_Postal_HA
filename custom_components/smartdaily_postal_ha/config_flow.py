@@ -61,7 +61,7 @@ class MyParcelTrackerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             # 用户已选择社区，存储选定的社区ID并创建配置条目
             return self.async_create_entry(
-                title="My Parcel Tracker",
+                title="智生活",
                 data={"DeviceID": self.device_id, "com_id": user_input["com_id"]},
             )
 

@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
+import html
 import re
 import aiohttp
 import requests
@@ -18,9 +19,22 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 DOMAIN = "smartdaily_postal_ha"
+DEVICE_NAME = "智生活"
 SCAN_INTERVAL = timedelta(minutes=5)
+BULLETIN_SCAN_INTERVAL = timedelta(minutes=30)
 MIN_TIME_BETWEEN_UPDATES = timedelta(hours=12)
 MAX_PACKAGE_SLOTS = 4  # 最多顯示 4 個包裹 slot
+MAX_BULLETIN_LIST = 5  # 屬性中最多列出 5 筆最新公告
+MAX_STATE_LENGTH = 255
+
+
+def clean_html_content(raw_content):
+    """Convert <br> tags to newlines and strip remaining HTML tags."""
+    if not raw_content:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", raw_content, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(text).strip()
 
 
 def parse_time(time_str):
@@ -166,6 +180,143 @@ class SmartdailyDataUpdateCoordinator(DataUpdateCoordinator):
         }
 
 
+class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
+    """Class to manage fetching Smartdaily community bulletins."""
+
+    def __init__(self, hass, device_id, com_id):
+        """Initialize the bulletin coordinator."""
+        super().__init__(
+            hass,
+            _LOGGER,
+            name="Smartdaily Bulletin",
+            update_interval=BULLETIN_SCAN_INTERVAL,
+        )
+        self._device_id = device_id
+        self._com_id = com_id
+        self._kingnet_auth = ""
+        self._cached_detail_id = None
+        self._cached_detail_data = None
+
+    def _update_token(self):
+        """Update the KingnetAuth token."""
+        headers_update_token = {
+            "Connection": "keep-alive",
+            "Accept": "application/json, text/plain, */*",
+        }
+        response = requests.get(
+            "https://api.smartdaily.com.tw/api/Valid/getHashCodeV2?code="
+            + self._device_id,
+            headers=headers_update_token,
+            timeout=15,
+        )
+        if response.status_code != 200:
+            raise UpdateFailed(f"Token update failed, status code: {response.status_code}")
+
+        data = response.json()
+        token = (data.get("Data") or {}).get("token")
+        if not token:
+            raise UpdateFailed("Token update failed: missing token in response")
+        self._kingnet_auth = "CommunityUser " + token
+
+    async def _async_update_data(self):
+        """Fetch bulletin data from API."""
+        try:
+            return await self.hass.async_add_executor_job(self._fetch_data)
+        except UpdateFailed:
+            raise
+        except Exception as err:
+            raise UpdateFailed(f"Error fetching bulletin data: {err}")
+
+    def _fetch_data(self):
+        """Fetch community bulletin data from API (blocking)."""
+        self._update_token()
+
+        list_url = (
+            f"https://api.smartdaily.com.tw/api/v3.24/Announcement/Community/List"
+            f"?ComId={self._com_id}&Offset=0&MaxCount=10"
+        )
+        list_headers = {
+            "Connection": "keep-alive",
+            "KingnetAuth": self._kingnet_auth,
+            "Accept": "application/json, text/plain, */*",
+            "x-app-version": "4.5.2",
+            "User-Agent": "Mozilla/5.0",
+        }
+
+        response = requests.get(list_url, headers=list_headers, timeout=15)
+        if response.status_code != 200:
+            raise UpdateFailed(f"Bulletin API request failed: {response.status_code}")
+
+        data = response.json()
+        announcements = (data.get("Data") or {}).get("Announcements") or []
+
+        if not announcements:
+            return {
+                "latest": {
+                    "id": "",
+                    "title": "無公告",
+                    "start_date": "",
+                    "end_date": "",
+                    "content": "",
+                    "attachments": [],
+                    "attachment_count": 0,
+                },
+                "total_count": 0,
+                "announcements": [],
+            }
+
+        latest = announcements[0]
+        announcement_id = latest.get("Id")
+
+        if (
+            announcement_id is not None
+            and announcement_id == self._cached_detail_id
+            and self._cached_detail_data is not None
+        ):
+            detail_data = self._cached_detail_data
+        else:
+            detail_data = {}
+            if announcement_id is not None:
+                detail_url = (
+                    f"https://api.smartdaily.com.tw/api/v3.2/Announcement/Detail"
+                    f"?com_id={self._com_id}&id={announcement_id}"
+                )
+                detail_response = requests.get(
+                    detail_url, headers=list_headers, timeout=15
+                )
+                if detail_response.status_code == 200:
+                    detail_data = detail_response.json().get("Data") or {}
+                    self._cached_detail_id = announcement_id
+                    self._cached_detail_data = detail_data
+
+        attached_files = detail_data.get("AttachedFile") or []
+        attachments = [f.get("Url", "") for f in attached_files if f.get("Url")]
+        content = clean_html_content(
+            detail_data.get("Content") or detail_data.get("Detail", "")
+        )
+
+        return {
+            "latest": {
+                "id": announcement_id,
+                "title": latest.get("Title", ""),
+                "start_date": latest.get("Start", ""),
+                "end_date": latest.get("End", ""),
+                "content": content,
+                "attachments": attachments,
+                "attachment_count": len(attachments),
+            },
+            "total_count": len(announcements),
+            "announcements": [
+                {
+                    "id": ann.get("Id"),
+                    "title": ann.get("Title", ""),
+                    "start_date": ann.get("Start", ""),
+                }
+                for ann in announcements[:MAX_BULLETIN_LIST]
+            ],
+        }
+
+
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Set up the sensor based on a config entry."""
     device_id = config_entry.data.get("DeviceID")
@@ -175,18 +326,25 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
     
-    # Create coordinator
+    # Create coordinators
     coordinator = SmartdailyDataUpdateCoordinator(hass, device_id, com_id)
+    bulletin_coordinator = SmartdailyBulletinUpdateCoordinator(hass, device_id, com_id)
     
     # Fetch initial data
     await coordinator.async_config_entry_first_refresh()
+    try:
+        await bulletin_coordinator.async_config_entry_first_refresh()
+    except Exception as err:
+        _LOGGER.warning("Initial community bulletin fetch failed: %s", err)
     
-    # Store coordinator
+    # Store coordinators
     hass.data[DOMAIN][config_entry.entry_id] = coordinator
+    hass.data[DOMAIN][f"{config_entry.entry_id}_bulletin"] = bulletin_coordinator
     
     # Create entities
     entities = [
         PackageTrackerSensor(coordinator, device_id, com_id),
+        CommunityBulletinSensor(bulletin_coordinator, device_id, com_id),
     ]
     
     # Add package slot sensors (1-4)
@@ -218,7 +376,7 @@ class PackageTrackerSensor(CoordinatorEntity, Entity):
         """Return information about the device."""
         return {
             "identifiers": {(DOMAIN, self._unique_id)},
-            "name": "智生活包裹追蹤",
+            "name": DEVICE_NAME,
             "manufacturer": "今網智生活",
         }
 
@@ -315,7 +473,7 @@ class PackageSlotSensor(CoordinatorEntity, Entity):
         """Return information about the device."""
         return {
             "identifiers": {(DOMAIN, f"{self._device_id}_{self._com_id}")},
-            "name": "智生活包裹追蹤",
+            "name": DEVICE_NAME,
             "manufacturer": "今網智生活",
         }
 
@@ -379,6 +537,75 @@ class PackageSlotSensor(CoordinatorEntity, Entity):
             "p_note": package.get("p_note"),
             "postal_logisticsText": package.get("postal_logisticsText", "Unavailable"),
             "postal_img": postal_img_url,
+        }
+
+    @property
+    def available(self):
+        """Return True if entity is available."""
+        return self.coordinator.last_update_success
+
+
+class CommunityBulletinSensor(CoordinatorEntity, Entity):
+    """Representation of a Community Bulletin Sensor."""
+
+    def __init__(self, coordinator, device_id, com_id):
+        """Initialize the community bulletin sensor."""
+        super().__init__(coordinator)
+        self._device_id = device_id
+        self._com_id = com_id
+        self._unique_id = f"{device_id}_{com_id}_bulletin"
+        self._name = "社區公告"
+        self._attr_has_entity_name = False
+
+    @property
+    def unique_id(self):
+        """Return a unique ID."""
+        return self._unique_id
+
+    @property
+    def device_info(self):
+        """Return information about the device."""
+        return {
+            "identifiers": {(DOMAIN, f"{self._device_id}_{self._com_id}")},
+            "name": DEVICE_NAME,
+            "manufacturer": "今網智生活",
+        }
+
+    @property
+    def icon(self):
+        """Return the icon of the sensor."""
+        return "mdi:bulletin-board"
+
+    @property
+    def name(self):
+        """Return the name of the sensor."""
+        return self._name
+
+    @property
+    def state(self):
+        """Return the latest announcement title as the sensor state."""
+        if self.coordinator.data is None:
+            return None
+        latest = self.coordinator.data.get("latest") or {}
+        title = latest.get("title") or "無公告"
+        return title[:MAX_STATE_LENGTH]
+
+    @property
+    def extra_state_attributes(self):
+        """Return bulletin details as attributes."""
+        if self.coordinator.data is None:
+            return {}
+        latest = self.coordinator.data.get("latest") or {}
+        return {
+            "id": latest.get("id", ""),
+            "title": latest.get("title", ""),
+            "start_date": latest.get("start_date", ""),
+            "end_date": latest.get("end_date", ""),
+            "content": latest.get("content", ""),
+            "attachments": latest.get("attachments", []),
+            "attachment_count": latest.get("attachment_count", 0),
+            "total_count": self.coordinator.data.get("total_count", 0),
+            "announcements": self.coordinator.data.get("announcements", []),
         }
 
     @property
