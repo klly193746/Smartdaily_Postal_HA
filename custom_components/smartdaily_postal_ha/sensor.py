@@ -20,8 +20,8 @@ from homeassistant.helpers.update_coordinator import (
 
 DOMAIN = "smartdaily_postal_ha"
 DEVICE_NAME = "智生活"
-SCAN_INTERVAL = timedelta(minutes=5)
-BULLETIN_SCAN_INTERVAL = timedelta(minutes=30)
+SCAN_INTERVAL = timedelta(minutes=15)
+BULLETIN_SCAN_INTERVAL = timedelta(minutes=15)
 MIN_TIME_BETWEEN_UPDATES = timedelta(hours=12)
 MAX_PACKAGE_SLOTS = 4  # 最多顯示 4 個包裹 slot
 MAX_BULLETIN_LIST = 5  # 屬性中最多列出 5 筆最新公告
