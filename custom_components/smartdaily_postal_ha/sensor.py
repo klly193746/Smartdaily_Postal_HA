@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta
 import html
 import re
+import time
 import aiohttp
 import requests
 import pytz
@@ -31,6 +32,10 @@ from .const import (
     DEFAULT_POSTAL_SCAN_INTERVAL,
     DEVICE_NAME,
     DOMAIN,
+    MAX_CONSECUTIVE_FAILURES,
+    REQUEST_MAX_RETRIES,
+    REQUEST_RETRY_DELAY,
+    REQUEST_TIMEOUT,
 )
 
 SCAN_INTERVAL = timedelta(minutes=DEFAULT_POSTAL_SCAN_INTERVAL)
@@ -71,6 +76,54 @@ def is_platform_ad(
         if any(kw in title for kw in ad_keywords):
             return True
     return False
+
+
+def _redact_error(err):
+    """Redact sensitive query parameters (such as code=DeviceID) from error messages."""
+    return re.sub(r"(code=)[^&\s'\")]+", r"\1***", str(err))
+
+
+def _request_get_with_retry(
+    url,
+    headers,
+    timeout=REQUEST_TIMEOUT,
+    max_retries=REQUEST_MAX_RETRIES,
+    retry_delay=REQUEST_RETRY_DELAY,
+):
+    """Perform an HTTP GET with timeout and linear backoff retries."""
+    base_url = url.split("?", 1)[0]
+    for attempt in range(max_retries + 1):
+        try:
+            response = requests.get(url, headers=headers, timeout=timeout)
+        except requests.exceptions.RequestException as err:
+            if attempt < max_retries:
+                delay = retry_delay * (attempt + 1)
+                _LOGGER.debug(
+                    "Request to %s failed (attempt %s/%s): %s; retrying in %ss",
+                    base_url,
+                    attempt + 1,
+                    max_retries + 1,
+                    _redact_error(err),
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+
+        if response.status_code in (429, 500, 502, 503, 504) and attempt < max_retries:
+            delay = retry_delay * (attempt + 1)
+            _LOGGER.debug(
+                "Request to %s returned HTTP %s (attempt %s/%s); retrying in %ss",
+                base_url,
+                response.status_code,
+                attempt + 1,
+                max_retries + 1,
+                delay,
+            )
+            time.sleep(delay)
+            continue
+
+        return response
 
 
 def parse_time(time_str):
@@ -131,6 +184,7 @@ class SmartdailyDataUpdateCoordinator(DataUpdateCoordinator):
         self._device_id = device_id
         self._com_id = com_id
         self._kingnet_auth = ""
+        self._consecutive_failures = 0
 
     def _update_token(self):
         """Update the KingnetAuth token."""
@@ -138,23 +192,43 @@ class SmartdailyDataUpdateCoordinator(DataUpdateCoordinator):
             "Connection": "keep-alive",
             "Accept": "application/json, text/plain, */*"
         }
-        response = requests.get(
+        response = _request_get_with_retry(
             "https://api.smartdaily.com.tw/api/Valid/getHashCodeV2?code="
             + self._device_id,
             headers=headers_update_token,
         )
-        if response.status_code == 200:
-            data = response.json()
-            self._kingnet_auth = "CommunityUser " + data["Data"]["token"]
-        else:
-            _LOGGER.error("Token update failed, status code: %s", response.status_code)
+        if response.status_code != 200:
+            raise UpdateFailed(f"Token update failed, status code: {response.status_code}")
+
+        data = response.json()
+        token = (data.get("Data") or {}).get("token")
+        if not token:
+            raise UpdateFailed("Token update failed: missing token in response")
+        self._kingnet_auth = "CommunityUser " + token
 
     async def _async_update_data(self):
         """Fetch data from API."""
         try:
-            return await self.hass.async_add_executor_job(self._fetch_data)
+            data = await self.hass.async_add_executor_job(self._fetch_data)
         except Exception as err:
-            raise UpdateFailed(f"Error fetching data: {err}")
+            self._consecutive_failures += 1
+            safe_err = _redact_error(err)
+            if (
+                self.data is not None
+                and self._consecutive_failures < MAX_CONSECUTIVE_FAILURES
+            ):
+                _LOGGER.warning(
+                    "Temporary error fetching Smartdaily postal data (%s/%s), keeping previous state: %s",
+                    self._consecutive_failures,
+                    MAX_CONSECUTIVE_FAILURES,
+                    safe_err,
+                )
+                return self.data
+            if isinstance(err, UpdateFailed):
+                raise UpdateFailed(safe_err) from err
+            raise UpdateFailed(f"Error fetching data: {safe_err}") from err
+        self._consecutive_failures = 0
+        return data
 
     def _fetch_data(self):
         """Fetch data from API (blocking)."""
@@ -167,7 +241,7 @@ class SmartdailyDataUpdateCoordinator(DataUpdateCoordinator):
             "Accept": "application/json, text/plain, */*"
         }
         
-        response = requests.get(url, headers=headers)
+        response = _request_get_with_retry(url, headers=headers)
         if response.status_code != 200:
             raise UpdateFailed(f"API request failed: {response.status_code}")
 
@@ -242,6 +316,7 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
         self._cached_detail_data = None
         self._filter_platform_ads = filter_platform_ads
         self._ad_keywords = list(ad_keywords or [])
+        self._consecutive_failures = 0
 
     def _update_token(self):
         """Update the KingnetAuth token."""
@@ -249,11 +324,10 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
             "Connection": "keep-alive",
             "Accept": "application/json, text/plain, */*",
         }
-        response = requests.get(
+        response = _request_get_with_retry(
             "https://api.smartdaily.com.tw/api/Valid/getHashCodeV2?code="
             + self._device_id,
             headers=headers_update_token,
-            timeout=15,
         )
         if response.status_code != 200:
             raise UpdateFailed(f"Token update failed, status code: {response.status_code}")
@@ -267,11 +341,26 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self):
         """Fetch bulletin data from API."""
         try:
-            return await self.hass.async_add_executor_job(self._fetch_data)
-        except UpdateFailed:
-            raise
+            data = await self.hass.async_add_executor_job(self._fetch_data)
         except Exception as err:
-            raise UpdateFailed(f"Error fetching bulletin data: {err}")
+            self._consecutive_failures += 1
+            safe_err = _redact_error(err)
+            if (
+                self.data is not None
+                and self._consecutive_failures < MAX_CONSECUTIVE_FAILURES
+            ):
+                _LOGGER.warning(
+                    "Temporary error fetching Smartdaily bulletin data (%s/%s), keeping previous state: %s",
+                    self._consecutive_failures,
+                    MAX_CONSECUTIVE_FAILURES,
+                    safe_err,
+                )
+                return self.data
+            if isinstance(err, UpdateFailed):
+                raise UpdateFailed(safe_err) from err
+            raise UpdateFailed(f"Error fetching bulletin data: {safe_err}") from err
+        self._consecutive_failures = 0
+        return data
 
     def _fetch_data(self):
         """Fetch community bulletin data from API (blocking)."""
@@ -289,7 +378,7 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
             "User-Agent": "Mozilla/5.0",
         }
 
-        response = requests.get(list_url, headers=list_headers, timeout=15)
+        response = _request_get_with_retry(list_url, headers=list_headers)
         if response.status_code != 200:
             raise UpdateFailed(f"Bulletin API request failed: {response.status_code}")
 
@@ -338,8 +427,8 @@ class SmartdailyBulletinUpdateCoordinator(DataUpdateCoordinator):
                     f"https://api.smartdaily.com.tw/api/v3.2/Announcement/Detail"
                     f"?com_id={self._com_id}&id={announcement_id}"
                 )
-                detail_response = requests.get(
-                    detail_url, headers=list_headers, timeout=15
+                detail_response = _request_get_with_retry(
+                    detail_url, headers=list_headers
                 )
                 if detail_response.status_code == 200:
                     detail_data = detail_response.json().get("Data") or {}

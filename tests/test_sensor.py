@@ -1,12 +1,17 @@
+import asyncio
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 import pytest
+import requests
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from custom_components.smartdaily_postal_ha.sensor import (
     CommunityBulletinSensor,
     PackageTrackerSensor,
     PackageSlotSensor,
     SmartdailyBulletinUpdateCoordinator,
     SmartdailyDataUpdateCoordinator,
+    _redact_error,
+    _request_get_with_retry,
     clean_html_content,
     is_platform_ad,
     parse_ad_keywords,
@@ -418,3 +423,182 @@ def test_bulletin_coordinator_custom_options_and_intervals():
         # kw_ad filtered by ad_keywords; sys_ad kept because filter_platform_ads=False
         assert result["latest"]["id"] == "sys_ad"
         assert result["latest"]["title"] == "平台一般訊息"
+
+
+def _make_mock_hass():
+    hass = MagicMock()
+
+    async def fake_executor_job(func, *args):
+        return func(*args)
+
+    hass.async_add_executor_job = fake_executor_job
+    return hass
+
+
+def test_redact_error_masks_code_parameter():
+    raw = (
+        "HTTPSConnectionPool(host='api.smartdaily.com.tw', port=443): "
+        "Max retries exceeded with url: /api/Valid/getHashCodeV2?code=SECRET12345&foo=bar "
+        "(Caused by ConnectTimeoutError)"
+    )
+    redacted = _redact_error(raw)
+    assert "SECRET12345" not in redacted
+    assert "code=***&foo=bar" in redacted
+    assert "api.smartdaily.com.tw" in redacted
+
+
+def test_request_get_with_retry_timeout_and_recovery():
+    ok_resp = MagicMock(status_code=200)
+    with (
+        patch(
+            "custom_components.smartdaily_postal_ha.sensor.requests.get",
+            side_effect=[requests.exceptions.ConnectTimeout("timed out"), ok_resp],
+        ) as mock_get,
+        patch("custom_components.smartdaily_postal_ha.sensor.time.sleep") as mock_sleep,
+    ):
+        resp = _request_get_with_retry(
+            "https://api.smartdaily.com.tw/api/Valid/getHashCodeV2?code=SECRET",
+            headers={"Accept": "application/json"},
+        )
+        assert resp is ok_resp
+        assert mock_get.call_count == 2
+        assert mock_get.call_args.kwargs["timeout"] == 15
+        mock_sleep.assert_called_once_with(2)
+
+
+def test_request_get_with_retry_http_503_then_success():
+    resp_503 = MagicMock(status_code=503)
+    resp_200 = MagicMock(status_code=200)
+    with (
+        patch(
+            "custom_components.smartdaily_postal_ha.sensor.requests.get",
+            side_effect=[resp_503, resp_200],
+        ) as mock_get,
+        patch("custom_components.smartdaily_postal_ha.sensor.time.sleep") as mock_sleep,
+    ):
+        resp = _request_get_with_retry(
+            "https://api.smartdaily.com.tw/api/Postal/getUserPostalList?com_id=c1",
+            headers={},
+        )
+        assert resp is resp_200
+        assert mock_get.call_count == 2
+        mock_sleep.assert_called_once_with(2)
+
+
+def test_request_get_with_retry_exhausted_raises():
+    with (
+        patch(
+            "custom_components.smartdaily_postal_ha.sensor.requests.get",
+            side_effect=requests.exceptions.ConnectTimeout("timed out"),
+        ) as mock_get,
+        patch("custom_components.smartdaily_postal_ha.sensor.time.sleep") as mock_sleep,
+    ):
+        with pytest.raises(requests.exceptions.ConnectTimeout):
+            _request_get_with_retry("https://example.com", headers={})
+        assert mock_get.call_count == 3
+        assert mock_sleep.call_count == 2
+        assert mock_sleep.call_args_list[0].args == (2,)
+        assert mock_sleep.call_args_list[1].args == (4,)
+
+
+def test_postal_coordinator_transient_failure_tolerance_and_reset():
+    hass = _make_mock_hass()
+    coordinator = SmartdailyDataUpdateCoordinator(hass, "SECRET_DEV", "com1")
+
+    # Initial failure (no previous data) raises UpdateFailed with redacted error
+    with patch.object(
+        coordinator,
+        "_fetch_data",
+        side_effect=requests.exceptions.ConnectTimeout(
+            "url=/api/Valid/getHashCodeV2?code=SECRET_DEV timed out"
+        ),
+    ):
+        with pytest.raises(UpdateFailed) as exc_info:
+            asyncio.run(coordinator._async_update_data())
+        assert "SECRET_DEV" not in str(exc_info.value)
+        assert "code=***" in str(exc_info.value)
+
+    # Seed previous valid data
+    previous = {"unclaimed_count": 1, "latest_package": {"p_status": 1}}
+    coordinator.data = previous
+    coordinator._consecutive_failures = 0
+
+    with patch.object(
+        coordinator,
+        "_fetch_data",
+        side_effect=requests.exceptions.ConnectTimeout("timed out"),
+    ):
+        # Failures 1 and 2 keep previous data
+        assert asyncio.run(coordinator._async_update_data()) is previous
+        assert coordinator._consecutive_failures == 1
+        assert asyncio.run(coordinator._async_update_data()) is previous
+        assert coordinator._consecutive_failures == 2
+        # Failure 3 raises UpdateFailed
+        with pytest.raises(UpdateFailed):
+            asyncio.run(coordinator._async_update_data())
+        assert coordinator._consecutive_failures == 3
+
+    # Recovery resets consecutive failure counter
+    recovered = {"unclaimed_count": 0, "latest_package": {"p_status": 2}}
+    with patch.object(coordinator, "_fetch_data", return_value=recovered):
+        assert asyncio.run(coordinator._async_update_data()) is recovered
+        assert coordinator._consecutive_failures == 0
+    coordinator.data = recovered
+
+    # A single failure after recovery is tolerated again
+    with patch.object(
+        coordinator,
+        "_fetch_data",
+        side_effect=requests.exceptions.ConnectionError("reset"),
+    ):
+        assert asyncio.run(coordinator._async_update_data()) is recovered
+        assert coordinator._consecutive_failures == 1
+
+
+def test_bulletin_coordinator_transient_failure_tolerance_and_reset():
+    hass = _make_mock_hass()
+    coordinator = SmartdailyBulletinUpdateCoordinator(hass, "SECRET_DEV", "com1")
+
+    # Initial failure raises UpdateFailed with redacted error
+    with patch.object(
+        coordinator,
+        "_fetch_data",
+        side_effect=requests.exceptions.ConnectTimeout(
+            "url=/api/Valid/getHashCodeV2?code=SECRET_DEV timed out"
+        ),
+    ):
+        with pytest.raises(UpdateFailed) as exc_info:
+            asyncio.run(coordinator._async_update_data())
+        assert "SECRET_DEV" not in str(exc_info.value)
+        assert "code=***" in str(exc_info.value)
+
+    previous = {"latest": {"id": "1", "title": "測試公告"}, "total_count": 1}
+    coordinator.data = previous
+    coordinator._consecutive_failures = 0
+
+    with patch.object(
+        coordinator,
+        "_fetch_data",
+        side_effect=requests.exceptions.ConnectTimeout("timed out"),
+    ):
+        assert asyncio.run(coordinator._async_update_data()) is previous
+        assert coordinator._consecutive_failures == 1
+        assert asyncio.run(coordinator._async_update_data()) is previous
+        assert coordinator._consecutive_failures == 2
+        with pytest.raises(UpdateFailed):
+            asyncio.run(coordinator._async_update_data())
+        assert coordinator._consecutive_failures == 3
+
+    recovered = {"latest": {"id": "2", "title": "新公告"}, "total_count": 1}
+    with patch.object(coordinator, "_fetch_data", return_value=recovered):
+        assert asyncio.run(coordinator._async_update_data()) is recovered
+        assert coordinator._consecutive_failures == 0
+    coordinator.data = recovered
+
+    with patch.object(
+        coordinator,
+        "_fetch_data",
+        side_effect=UpdateFailed("Token update failed, status code: 500"),
+    ):
+        assert asyncio.run(coordinator._async_update_data()) is recovered
+        assert coordinator._consecutive_failures == 1
